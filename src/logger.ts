@@ -1,6 +1,7 @@
-import { config } from './config.js';
+import { authConfig, config } from './config.js';
 
-const SECRETS = [config.SUPABASE_SERVICE_KEY, config.CRON_SECRET].filter(Boolean);
+// Service key plus fiecare token MCP: CRON_SECRET și cele din MCP_TOKENS.
+const SECRETS = [config.SUPABASE_SERVICE_KEY, ...authConfig.tokens.map((entry) => entry.token)].filter(Boolean);
 
 function redact(s: string): string {
   let out = s;
