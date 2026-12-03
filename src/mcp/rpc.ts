@@ -118,8 +118,9 @@ export function createRpcHandler(deps: RpcDeps) {
   const instructions = deps.instructions ?? SERVER_INSTRUCTIONS;
 
   // Erorile de protocol (tool inexistent, parametri lipsă) sunt erori JSON-RPC.
-  // Tot ce ține de execuție (permisiune, argumente, eșec ffmpeg) se întoarce ca
-  // rezultat cu isError, ca modelul să vadă mesajul și să se corecteze singur.
+  // Tot ce ține de apel (permisiune, argumente, eșec la crearea jobului) se
+  // întoarce ca rezultat cu isError, ca modelul să vadă mesajul și să se corecteze
+  // singur. Eșecurile din procesare (descărcare, ffmpeg) apar în get_job_status.
   async function callTool(params: unknown, principal: Principal): Promise<Outcome> {
     if (!isRecord(params) || typeof params.name !== 'string' || params.name === '') {
       return { error: { code: ERROR_INVALID_PARAMS, message: 'Invalid params: tools/call needs a tool name' } };
