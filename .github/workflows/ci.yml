@@ -1,0 +1,32 @@
+name: CI
+
+# Aceeași compilare ca în Dockerfile (npm ci, npm run build) plus testele unitare,
+# pe fiecare PR și pe main, ca Render să nu fie primul loc unde se vede o eroare.
+# Fără secrete: testele unitare nu ating rețeaua, Supabase sau ffmpeg.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:unit
