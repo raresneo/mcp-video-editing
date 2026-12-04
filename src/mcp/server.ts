@@ -1,6 +1,6 @@
 import { TOOLS } from './tools.js';
 import { enqueue } from '../jobs.js';
-import { getJob } from '../supabase.js';
+import { findByIdempotency, getJob } from '../supabase.js';
 import { downloadToTmp } from '../media/download.js';
 import { cleanup } from '../media/cleanup.js';
 import { FORMAT_DIMS, TMP_DIR, config } from '../config.js';
@@ -15,6 +15,8 @@ import { supabase } from '../supabase.js';
 import { renderEffects } from '../media/effects.js';
 import { safeDownloadToTmp, type SafeDownloaded } from '../media/safeUrl.js';
 import { rm } from 'node:fs/promises';
+import { createRpcHandler } from './rpc.js';
+import { resolveToolName, type CanonicalToolName } from './policy.js';
 
 // ---- Handlerele efective (rulează în background prin jobs.enqueue) ----
 
@@ -180,6 +182,13 @@ async function hApplyEffects(input: any) {
 }
 
 async function enqueueMusic(name: string, input: any, key: string | null): Promise<any> {
+  // Același contract ca jobs.enqueue: un retry cu aceeași cheie întoarce jobul
+  // existent, nu o eroare de unicitate din Postgres.
+  if (key) {
+    const existing = await findByIdempotency(key);
+    if (existing) return { job_id: existing.id, status: existing.status, output_url: existing.output_url };
+  }
+
   const { data, error } = await supabase.from('video_jobs').insert({
     tool: name, input, idempotency_key: key
   }).select('id').single();
@@ -199,7 +208,9 @@ async function enqueueMusic(name: string, input: any, key: string | null): Promi
       await supabase.from('video_jobs').update({ status: 'failed', error: e.message }).eq('id', jobId);
     }
   })();
-  return { content: [{ type: 'text', text: jobId }] };
+  // Aceeași formă ca restul tool-urilor asincrone. Înainte întorcea { content: [...] },
+  // pe care dispecerul îl împacheta a doua oară (JSON în JSON).
+  return { job_id: jobId, status: 'pending', output_url: null };
 }
 
 async function hListAudioLibrary(args: any): Promise<any> {
@@ -211,61 +222,44 @@ async function hListAudioLibrary(args: any): Promise<any> {
   const { data, error } = await q;
   if (error) throw new Error(`DB Error: ${error.message}`);
   
-  return {
-    content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
-  };
+  // Lista simplă: dispecerul o serializează o singură dată.
+  return data ?? [];
 }
 
-// Mapare tool -> handler async (toate întorc job_id, mai puțin get_job_status care e sincron).
-export async function runTool(name: string, args: any): Promise<any> {
-  const key = args?.idempotency_key ?? null;
-  switch (name) {
-    case 'concat_clips': return enqueue(name, args, key, hConcat);
-    case 'add_audio': return enqueue(name, args, key, hAddAudio);
-    case 'add_captions': return enqueue(name, args, key, hCaptions);
-    case 'trim_video': return enqueue(name, args, key, hTrim);
-    case 'normalize_platform': return enqueue(name, args, key, hNormalize);
-    case 'add_text_overlay_image': return enqueue(name, args, key, hOverlay);
-    case 'apply_video_effects': return enqueue(name, args, key, hApplyEffects);
-    case 'generate_music': return enqueueMusic(name, args, key);
-    case 'list_audio_library': return hListAudioLibrary(args);
-    case 'get_job_status': {
-      const job = await getJob(args.job_id);
-      if (!job) throw new Error(`job inexistent: ${args.job_id}`);
-      return { job_id: job.id, status: job.status, output_url: job.output_url, error: job.error, meta: job.meta };
-    }
-    default: throw new Error(`tool necunoscut: ${name}`);
-  }
+type ToolRunner = (args: any, key: string | null) => Promise<unknown>;
+
+// Câte un handler pentru fiecare nume canonic din TOOL_POLICY (mcp/policy.ts).
+// Tipul Record obligă compilatorul să refuze un tool cu politică dar fără handler
+// și un handler fără politică, iar test/policy.test.ts cere ca tools.ts și
+// politica să aibă aceleași nume. Toate întorc job_id, mai puțin get_job_status
+// și list_audio_library, care răspund pe loc.
+const RUNNERS: Record<CanonicalToolName, ToolRunner> = {
+  concat_clips: (args, key) => enqueue('concat_clips', args, key, hConcat),
+  add_audio: (args, key) => enqueue('add_audio', args, key, hAddAudio),
+  add_captions: (args, key) => enqueue('add_captions', args, key, hCaptions),
+  trim_clip: (args, key) => enqueue('trim_clip', args, key, hTrim),
+  normalize_for_platform: (args, key) => enqueue('normalize_for_platform', args, key, hNormalize),
+  add_text_overlay_image: (args, key) => enqueue('add_text_overlay_image', args, key, hOverlay),
+  apply_video_effects: (args, key) => enqueue('apply_video_effects', args, key, hApplyEffects),
+  generate_music: (args, key) => enqueueMusic('generate_music', args, key),
+  list_audio_library: (args) => hListAudioLibrary(args),
+  get_job_status: async (args) => {
+    const job = await getJob(args.job_id);
+    if (!job) throw new Error(`job inexistent: ${args.job_id}`);
+    return { job_id: job.id, status: job.status, output_url: job.output_url, error: job.error, meta: job.meta };
+  },
+};
+
+// Acceptă numele din tools/list și cele două nume vechi (trim_video,
+// normalize_platform), care rămân aliasuri. Jobul se salvează cu numele canonic.
+export async function runTool(name: string, args: any): Promise<unknown> {
+  const canonical = resolveToolName(name);
+  if (!canonical) throw new Error(`tool necunoscut: ${name}`);
+  const input = args ?? {};
+  return RUNNERS[canonical](input, input.idempotency_key ?? null);
 }
 
 // ---- JSON-RPC dispatcher ----
-export async function handleRpc(body: any): Promise<any> {
-  const { id, method, params } = body ?? {};
-  const reply = (result: any) => ({ jsonrpc: '2.0', id, result });
-  const fail = (code: number, message: string) => ({ jsonrpc: '2.0', id, error: { code, message } });
-  
-  try {
-    switch (method) {
-      case 'initialize':
-        return reply({
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {} },
-          serverInfo: { name: 'mcp-video-editing', version: '1.0.0' },
-        });
-      case 'tools/list':
-        return reply({ tools: TOOLS });
-      case 'tools/call': {
-        const out = await runTool(params.name, params.arguments ?? {});
-        return reply({ content: [{ type: 'text', text: JSON.stringify(out) }] });
-      }
-      case 'notifications/initialized':
-        return null; // notificare, fără răspuns
-      default:
-        return fail(-32601, `Method not found: ${method}`);
-    }
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    log.error('rpc error', method, msg);
-    return fail(-32000, msg);
-  }
-}
+// Protocolul, permisiunile și verificarea argumentelor sunt în mcp/rpc.ts, fără
+// dependențe, ca să fie testate fără Supabase și fără ffmpeg.
+export const handleRpc = createRpcHandler({ tools: TOOLS, runTool, log });

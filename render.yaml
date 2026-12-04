@@ -14,7 +14,7 @@ services:
       - key: SUPABASE_BUCKET
         value: media-out
       - key: CRON_SECRET
-        value: super-parola-mea-123
+        sync: false # doar în dashboard-ul Render, niciodată aici: repo-ul e public
       - key: GOOGLE_CLOUD_PROJECT
         sync: false
       - key: GOOGLE_APPLICATION_CREDENTIALS

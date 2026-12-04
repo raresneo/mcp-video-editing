@@ -1,0 +1,44 @@
+name: CI
+
+# Două verificări pe fiecare PR și pe main, ca Render să nu fie primul loc unde se
+# vede o eroare:
+#   1. aceeași compilare ca în Dockerfile (npm ci, npm run build) plus testele unitare;
+#   2. imaginea Docker, construită din același Dockerfile pe care îl folosește Render.
+# Fără secrete: testele unitare nu ating rețeaua, Supabase sau ffmpeg.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:unit
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      # Imaginea doar se construiește (apt, npm ci, npm run build în node:22-bookworm-slim).
+      # Nu e pornită: serverul are nevoie de Supabase ca să ajungă la /health.
+      - run: docker build -t mcp-video-editing:ci .
